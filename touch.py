@@ -1,5 +1,6 @@
 """I2C1 devices on the 470. Host events cross into the bus thread here."""
 from collections import deque
+from datetime import datetime, timezone
 from threading import Lock
 
 
@@ -68,7 +69,27 @@ class FT6336U(Registers):
         return data
 
 
-def devices(touch):
+class PCF8563(Registers):
+    """Host-backed UTC calendar for the 470's boot-time RTC read."""
+    def __init__(self):
+        super().__init__()
+        self.written = False
+
+    def transact(self, write, size):
+        if len(write) == 8 and write[0] == 2:
+            self.written = True
+        if size and not self.written:
+            now = datetime.now(timezone.utc)
+            values = (now.second, now.minute, now.hour, now.day, now.isoweekday() % 7,
+                      now.month, now.year % 100)
+            self.mem[2:9] = bytes(16 * (n // 10) + n % 10 for n in values)
+        return super().transact(write, size)
+
+
+def devices(touch, rtc=True):
     pmic = Registers()
     pmic.mem[7] = 1
-    return {0x20: Registers(0xff), 0x62: pmic, 0x38: touch}
+    board = {0x20: Registers(0xff), 0x62: pmic, 0x38: touch}
+    if rtc:
+        board[0x51] = PCF8563()
+    return board

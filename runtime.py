@@ -10,6 +10,7 @@ import sys
 import threading
 
 from capture import ROOT, merge, symbols, require
+from media import peripherals
 from screen import Screen
 from touch import FT6336U, devices
 
@@ -24,8 +25,8 @@ def ports():
         return a.getsockname()[1], b.getsockname()[1]
 
 
-def bus(sock, wire, touch):
-    board = devices(touch)
+def bus(sock, wire, touch, rtc):
+    board = devices(touch, rtc)
     claims = [wire.i2c_claim(addr, scl_pin=1, sda_pin=0) for addr in board]
     wire.send(sock, wire.register("metalio", wire.gpio_claim(1 << 5), *claims))
     _, ack = wire.recv(sock)
@@ -51,9 +52,10 @@ def bus(sock, wire, touch):
 
 
 class Reader:
-    def __init__(self, build, fresh=False):
+    def __init__(self, build, fresh=False, offline=False, out=None):
+        self.offline = offline
         self.fresh = fresh
-        self.out = ROOT / "out" / ("fresh" if fresh else "live")
+        self.out = out or ROOT / "out" / ("fresh" if fresh else "live")
         self.out.mkdir(parents=True, exist_ok=True)
         self.flash, self.elf = merge(build.resolve(), self.out)
         self.symbols = symbols(self.elf)
@@ -87,7 +89,7 @@ class Reader:
         debug, cosim = ports()
         emu = Path(os.environ.get("ESP_EMU_PATH", tools / "esp-emu")).resolve()
         args = [emu, "--chip", "esp32s31", "--firmware", self.flash, "--elf", self.elf,
-                "--psram-size", "16M", "--net", "user,restrict=yes,net=10.0.2.0/24",
+                "--psram-size", "16M", *peripherals(self.out, self.fresh, self.offline),
                 "--log-color", "never", "--gdb", str(debug), "--gdb-halt",
                 "--cosim-tcp", f"127.0.0.1:{cosim}"]
         if not self.fresh:
@@ -105,7 +107,7 @@ class Reader:
                 if not self.closing.is_set():
                     self.errors.put(str(err))
 
-        for port, target in [(cosim, lambda sock: bus(sock, wire, self.touch)),
+        for port, target in [(cosim, lambda sock: bus(sock, wire, self.touch, not self.fresh)),
                              (debug, lambda sock: Screen(sock).stream(self.symbols, self.frames.put))]:
             threading.Thread(target=worker, args=(port, target), daemon=True).start()
 

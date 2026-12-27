@@ -1,0 +1,157 @@
+"""Read only the virtual FAT16 volume. Never extract files or print identifiers."""
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+import struct
+import zlib
+
+from media import CARD_SIZE, SETTINGS
+
+
+@dataclass
+class Counts:
+    shelves: int = 0
+    books: int = 0
+    catalogs: int = 0
+    chapters: int = 0
+    covers: int = 0
+    invalid: int = 0
+    backups: int = 0
+
+
+def snapshot(data, kind):
+    """Check schema, row count and CRC over the concatenated JSON rows."""
+    lines = data.split(b"\n")
+    if len(lines) < 3 or lines[-1] or any(len(line) > 4094 for line in lines):
+        raise ValueError("Truncated snapshot")
+    header = json.loads(lines[0])
+    rows = len(lines) - 3
+    if (header != {"schema": 1, "kind": kind, "rows": rows}
+            or rows > (4096 if kind == "shelf" else 16384)):
+        raise ValueError("Invalid snapshot header")
+    crc = 0
+    for line in lines[1:-2]:
+        row = json.loads(line)
+        if not isinstance(row, dict) or not isinstance(row.get("title"), str):
+            raise ValueError("Invalid snapshot row")
+        crc = zlib.crc32(line, crc)
+    if lines[-2] != b'{"crc":"%08x"}' % crc:
+        raise ValueError("Snapshot CRC mismatch")
+    return rows
+
+
+class Card:
+    """Bounded reader for our unpartitioned, 512-byte cluster FAT16 images."""
+    def __init__(self, path):
+        with path.open("rb") as source:
+            self.data = source.read(CARD_SIZE + 1)
+        data = self.data
+        if len(data) != CARD_SIZE or data[510:512] != b"\x55\xaa":
+            raise ValueError("Invalid SD image")
+        size, spc, reserved, copies, entries, sectors, _, length = struct.unpack_from("<HBHBHHBH", data, 11)
+        root = (reserved + copies * length) * 512
+        self.first = root + entries * 32
+        self.fat = data[reserved * 512:(reserved + length) * 512]
+        if ((size, spc, copies, sectors) != (512, 1, 2, CARD_SIZE // 512)
+                or not 0 < root < self.first < CARD_SIZE or length * 256 < (CARD_SIZE - self.first) // 512 + 2):
+            raise ValueError("Unexpected FAT layout")
+        self.root = self.directory(data[root:self.first])
+
+    def chain(self, cluster):
+        result = bytearray()
+        seen = set()
+        while cluster < 0xfff8:
+            pos = self.first + (cluster - 2) * 512
+            if cluster < 2 or pos + 512 > len(self.data) or cluster in seen:
+                raise ValueError("Invalid FAT chain")
+            seen.add(cluster)
+            result.extend(self.data[pos:pos + 512])
+            cluster = struct.unpack_from("<H", self.fat, 2 * cluster)[0]
+        return bytes(result)
+
+    @staticmethod
+    def directory(data):
+        files = {}
+        long_name = b""
+        for pos in range(0, len(data), 32):
+            entry = data[pos:pos + 32]
+            if entry[0] == 0:
+                break
+            attr = entry[11]
+            if entry[0] == 0xe5:
+                long_name = b""
+                continue
+            if attr == 15:
+                if entry[0] & 64:
+                    long_name = b""
+                long_name = entry[1:11] + entry[14:26] + entry[28:32] + long_name
+                continue
+            if long_name:
+                name = long_name.decode("utf-16le", "replace").split("\x00")[0]
+                long_name = b""
+            else:
+                short = entry[:8].rstrip() + b"." + entry[8:11].rstrip()
+                name = short.rstrip(b".").decode("ascii", "replace")
+            if name and not attr & 8 and name not in (".", ".."):
+                cluster, length = struct.unpack_from("<HI", entry, 26)
+                files[name.lower()] = (bool(attr & 16), cluster, length)
+        return files
+
+    def folder(self, files, name):
+        is_dir, cluster, _ = files.get(name, (False, 0, 0))
+        return self.directory(self.chain(cluster)) if is_dir else {}
+
+    def counts(self):
+        stats = Counts()
+        base = self.root
+        for name in (SETTINGS / "system/weread").parts:
+            base = self.folder(base, name)
+        for account in base:
+            if not re.fullmatch("[0-9a-f]{32}", account):
+                continue
+            files = self.folder(base, account)
+            stats.covers += sum(1 for n, (d, _, size) in files.items()
+                                if not d and size and re.fullmatch(r"[0-9a-f]{32}\.img", n))
+            names = {n.removesuffix(".bak") for n in files}
+            for name in names:
+                if name == "shelf.jsonl":
+                    kind = "shelf"
+                elif re.fullmatch(r"toc-[0-9a-f]{32}\.jsonl", name):
+                    kind = "catalog"
+                else:
+                    continue
+                for suffix in ("", ".bak"):
+                    if name + suffix not in files:
+                        continue
+                    directory, cluster, size = files[name + suffix]
+                    try:
+                        data = self.chain(cluster)
+                        if directory or len(data) < size:
+                            raise ValueError("Truncated file")
+                        rows = snapshot(data[:size], kind)
+                    except ValueError:
+                        continue
+                    stats.backups += bool(suffix)
+                    if kind == "shelf":
+                        stats.shelves += 1
+                        stats.books += rows
+                    else:
+                        stats.catalogs += 1
+                        stats.chapters += rows
+                    break
+                else:
+                    stats.invalid += 1
+        return stats
+
+
+if __name__ == "__main__":
+    path = Path(__file__).resolve().parent / "out/live/sdcard.img"
+    if not path.exists():
+        raise SystemExit("请先运行 make login 创建 SD 卡并同步书架。")
+    stats = Card(path).counts()
+    print(f"书架 {stats.shelves} 份，共 {stats.books} 本书，目录 {stats.catalogs} 份，"
+          f"共 {stats.chapters} 章，封面文件 {stats.covers} 个。")
+    print(f"使用备份 {stats.backups} 份，损坏 {stats.invalid} 份。")
+    if stats.invalid or not stats.shelves:
+        raise SystemExit("未检测到完整书架，或存在损坏的快照。")

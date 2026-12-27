@@ -28,7 +28,8 @@ class Window:
         self.last_action = time.monotonic()
         self.note = ""
         self.error = None
-        root.title("Metalio 470" + (" · 全新体验" if reader.fresh else " · 470-reader"))
+        mode = "全新体验" if reader.fresh else ("断网 · SD" if reader.offline else "虚拟 Wi-Fi · SD")
+        root.title(f"Metalio 470  ·  {mode}")
         root.configure(bg=BODY)
         k = max(27, min(70, (root.winfo_screenheight() - 226) // 16))
         root.geometry(f"{9*k+24}x{16*k+TOP+BOTTOM}")
@@ -120,7 +121,7 @@ class Window:
                 self.count += 1
             self.render()
             self.update_status()
-        if not self.reader.paused and time.monotonic()-self.last_action > 120:
+        if not self.reader.paused and time.monotonic()-self.last_action > (120 if self.reader.fresh else 360):
             self.pause(True)
         self.root.after(25, self.pump)
 
@@ -200,7 +201,7 @@ class Window:
         self.update_status()
 
 
-def run(build, fresh=False, on_ready=None):
+def run(build, fresh=False, on_ready=None, offline=False):
     os.umask(0o077)
     folder = ROOT / "out" / ("fresh" if fresh else "live")
     folder.mkdir(exist_ok=True, parents=True)
@@ -209,7 +210,7 @@ def run(build, fresh=False, on_ready=None):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit("This virtual reader is already open.")
-        reader = Reader(build, fresh)
+        reader = Reader(build, fresh, offline)
         root = tk.Tk(className="Metalio")
         try:
             window = Window(root, reader)
@@ -228,5 +229,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", type=Path, default=ROOT.parent / "weread-firmware/build/470-reader")
     parser.add_argument("--fresh", action="store_true", help="Isolated, non-persistent cold start")
+    parser.add_argument("--offline", action="store_true", help="Boot with SD but no saved access point")
     options = parser.parse_args()
-    run(options.build, options.fresh)
+    run(options.build, options.fresh, offline=options.offline)

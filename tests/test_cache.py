@@ -1,0 +1,48 @@
+import struct
+import unittest
+import zlib
+from unittest.mock import Mock
+
+from cache import Card, snapshot
+
+
+class SnapshotTest(unittest.TestCase):
+    def setUp(self):
+        row = '{"title":"样例"}'.encode()
+        self.data = (b'{"schema":1,"kind":"shelf","rows":2}\n' + (row+b"\n")*2 +
+                     b'{"crc":"%08x"}\n' % zlib.crc32(row+row))
+
+    def test_crc_omits_line_breaks(self):
+        self.assertEqual(snapshot(self.data, "shelf"), 2)
+        self.assertEqual(snapshot(b'{"schema":1,"kind":"catalog","rows":0}\n{"crc":"00000000"}\n',
+                                  "catalog"), 0)
+
+    def test_reject_bad_kind_crc_count_and_truncation(self):
+        for data in (self.data.replace(b"shelf", b"catalog"), self.data.replace(b'":2', b'":0'),
+                     self.data.replace("样".encode(), b"x"), self.data[:-1], self.data+b"junk\n"):
+            with self.assertRaises(ValueError):
+                snapshot(data, "shelf")
+
+    def test_fallback_and_do_not_count_backup_twice(self):
+        card = object.__new__(Card)
+        card.root = {}
+        files = {"shelf.jsonl": (False, 3, len(self.data)),
+                 "shelf.jsonl.bak": (False, 4, len(self.data))}
+        card.folder = lambda base, name: files if name == "a"*32 else {"a"*32: ()}
+        card.chain = Mock(side_effect=[b"", self.data])
+        stats = card.counts()
+        self.assertEqual((stats.books, stats.backups, stats.invalid), (2, 1, 0))
+        card.chain = Mock(return_value=self.data)
+        self.assertEqual(card.counts().books, 2)
+        card.chain = Mock(return_value=b"")
+        self.assertEqual(card.counts().invalid, 1)
+
+    def test_reject_fat_loop_and_follow_fragmented_file(self):
+        card = object.__new__(Card)
+        card.data = b"A"*512 + b"B"*512 + b"C"*512
+        card.first = 0
+        card.fat = struct.pack("<5H", 0, 0, 4, 0, 2)
+        with self.assertRaises(ValueError):
+            card.chain(2)
+        card.fat = struct.pack("<5H", 0, 0, 4, 0, 0xffff)
+        self.assertEqual(card.chain(2), b"A"*512 + b"C"*512)
