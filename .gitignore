@@ -1,0 +1,10 @@
+/.tools/
+/out/
+__pycache__/
+*.pyc
+*.bin
+*.elf
+*.raw
+*.img
+*.log
+.DS_Store
