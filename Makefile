@@ -14,3 +14,23 @@ setup:
 
 test:
 	"$(PYTHON)" -m unittest discover -s tests -v
+
+.PHONY: live fresh smoke weread wire
+fresh: WINDOW_ARGS = --fresh
+weread: WINDOW_ARGS = --stay
+live fresh: setup wire
+	"$(PYTHON)" live.py --build "$(BUILD)" $(WINDOW_ARGS)
+
+smoke weread: setup wire
+	"$(PYTHON)" smoke.py --build "$(BUILD)" $(WINDOW_ARGS)
+
+wire: .tools/esp_wire.py
+
+.tools/esp_wire.py:
+	@mkdir -p .tools
+	@set -eu; tmp=$$(mktemp .tools/esp_wire.XXXXXXXX); \
+	trap 'rm -f "$$tmp"' EXIT; \
+	curl -fsSL --proto '=https' --retry 2 \
+	  https://raw.githubusercontent.com/espressif/esp-emulator/v1.6.0/tools/cosim_tcp/wire.py -o "$$tmp"; \
+	echo "964a8ec72a1de97f5241af383a7dc85425f7357885f45a99692264c1b7a0f4e0  $$tmp" | shasum -a 256 -c -; \
+	mv "$$tmp" $@
