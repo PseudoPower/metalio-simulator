@@ -18,6 +18,30 @@ class Counts:
     covers: int = 0
     invalid: int = 0
     backups: int = 0
+    cached_chapters: int = 0
+    positions: int = 0
+
+
+MAX_CHAPTER = 512 * 1024
+
+
+def validate_text(data):
+    if len(data) < 12:
+        raise ValueError("Missing chapter header")
+    magic, size, crc = struct.unpack_from("<4sII", data)
+    text = data[12:]
+    if (magic != b"WRT1" or not 0 < size <= MAX_CHAPTER or size != len(text) or
+            crc != zlib.crc32(text) or b"\x00" in text or not text.decode("utf-8").strip("\ufeff \t\n\r\u3000")):
+        raise ValueError("Invalid chapter")
+
+
+def position(data):
+    if len(data) != 16:
+        raise ValueError("Incomplete position")
+    magic, uid, offset, crc = struct.unpack("<4sIII", data)
+    if magic != b"WRP1" or uid > 0x7fffffff or offset >= MAX_CHAPTER or zlib.crc32(data[:12]) != crc:
+        raise ValueError("Invalid position")
+    return uid, offset
 
 
 def snapshot(data, kind):
@@ -119,6 +143,10 @@ class Card:
                     kind = "shelf"
                 elif re.fullmatch(r"toc-[0-9a-f]{32}\.jsonl", name):
                     kind = "catalog"
+                elif re.fullmatch(r"ch-[0-9a-f]{32}-[0-9]+\.wrt", name):
+                    kind = "text"
+                elif re.fullmatch(r"pos-[0-9a-f]{32}\.wrp", name):
+                    kind = "position"
                 else:
                     continue
                 for suffix in ("", ".bak"):
@@ -129,13 +157,22 @@ class Card:
                         data = self.chain(cluster)
                         if directory or len(data) < size:
                             raise ValueError("Truncated file")
-                        rows = snapshot(data[:size], kind)
+                        if kind == "text":
+                            validate_text(data[:size])
+                        elif kind == "position":
+                            position(data[:size])
+                        else:
+                            rows = snapshot(data[:size], kind)
                     except ValueError:
                         continue
                     stats.backups += bool(suffix)
                     if kind == "shelf":
                         stats.shelves += 1
                         stats.books += rows
+                    elif kind == "text":
+                        stats.cached_chapters += 1
+                    elif kind == "position":
+                        stats.positions += 1
                     else:
                         stats.catalogs += 1
                         stats.chapters += rows
@@ -152,6 +189,7 @@ if __name__ == "__main__":
     stats = Card(path).counts()
     print(f"书架 {stats.shelves} 份，共 {stats.books} 本书，目录 {stats.catalogs} 份，"
           f"共 {stats.chapters} 章，封面文件 {stats.covers} 个。")
+    print(f"已缓存正文 {stats.cached_chapters} 章，已保存进度 {stats.positions} 份。")
     print(f"使用备份 {stats.backups} 份，损坏 {stats.invalid} 份。")
     if stats.invalid or not stats.shelves:
         raise SystemExit("未检测到完整书架，或存在损坏的快照。")

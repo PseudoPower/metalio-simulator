@@ -16,7 +16,7 @@ setup:
 test:
 	"$(PYTHON)" -m unittest discover -s tests -v
 
-.PHONY: live fresh smoke weread login offline cache offline-smoke wire
+.PHONY: live fresh smoke weread login offline cache offline-smoke reading-smoke wire
 fresh: WINDOW_ARGS = --fresh
 weread: WINDOW_ARGS = --stay
 login: WINDOW_ARGS = --stay --login
@@ -29,6 +29,9 @@ smoke weread login offline: setup wire
 
 cache:
 	"$(PYTHON)" cache.py
+
+reading-smoke: setup wire
+	"$(PYTHON)" reading_test.py --build "$(BUILD)"
 
 offline-smoke: setup wire
 	"$(PYTHON)" offline_test.py --build "$(BUILD)"

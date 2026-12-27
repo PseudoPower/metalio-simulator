@@ -3,7 +3,7 @@ import unittest
 import zlib
 from unittest.mock import Mock
 
-from cache import Card, snapshot
+from cache import Card, snapshot, position, validate_text
 
 
 class SnapshotTest(unittest.TestCase):
@@ -46,3 +46,17 @@ class SnapshotTest(unittest.TestCase):
             card.chain(2)
         card.fat = struct.pack("<5H", 0, 0, 4, 0, 0xffff)
         self.assertEqual(card.chain(2), b"A"*512 + b"C"*512)
+
+    def test_chapter_and_position_integrity(self):
+        text = "测试章节".encode()
+        data = struct.pack("<4sII", b"WRT1", len(text), zlib.crc32(text)) + text
+        validate_text(data)
+        for bad in (data[:-1], data + b"x", data[:-1] + b"x", data[2:]):
+            with self.assertRaises(ValueError):
+                validate_text(bad)
+        mark = struct.pack("<4sII", b"WRP1", 3, 6)
+        mark += struct.pack("<I", zlib.crc32(mark))
+        self.assertEqual(position(mark), (3, 6))
+        for bad in (mark[:-1], mark + b"x", mark[:-1] + bytes([mark[-1] ^ 1])):
+            with self.assertRaises(ValueError):
+                position(bad)

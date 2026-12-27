@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import time
@@ -29,7 +30,7 @@ def snapshot(path, kind, rows):
     path.write_bytes(b"\n".join([header, *lines, b'{"crc":"%08x"}' % crc, b""]))
 
 
-def prepare(out):
+def prepare(out, chapters=()):
     csv = out / "fixture.csv"
     csv.write_text("""key,type,encoding,value
 ui_cn,namespace,,
@@ -50,6 +51,10 @@ user_name,data,string,离线测试
     snapshot(folder / f"toc-{key('demo|1')}.jsonl", "catalog", [
         dict(title="第一章 虚拟墨水屏", uid=1, index=1, level=1, paid=False),
         dict(title="第二章 离线模式", uid=2, index=2, level=1, paid=False)])
+    for uid, text in enumerate(chapters, start=1):
+        payload = text.encode("utf-8")
+        data = struct.pack("<4sII", b"WRT1", len(payload), zlib.crc32(payload)) + payload
+        (folder / f"ch-{key('demo|1')}-{uid}.wrt").write_bytes(data)
     format_card(root, out / "sdcard.img")
 
 
