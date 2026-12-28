@@ -30,7 +30,7 @@ def snapshot(path, kind, rows):
     path.write_bytes(b"\n".join([header, *lines, b'{"crc":"%08x"}' % crc, b""]))
 
 
-def prepare(out, chapters=()):
+def prepare(out, chapters=(), customize=None):
     csv = out / "fixture.csv"
     csv.write_text("""key,type,encoding,value
 ui_cn,namespace,,
@@ -55,6 +55,8 @@ user_name,data,string,离线测试
         payload = text.encode("utf-8")
         data = struct.pack("<4sII", b"WRT1", len(payload), zlib.crc32(payload)) + payload
         (folder / f"ch-{key('demo|1')}-{uid}.wrt").write_bytes(data)
+    if customize:
+        customize(folder)
     format_card(root, out / "sdcard.img")
 
 

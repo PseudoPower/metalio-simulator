@@ -63,6 +63,16 @@ class SnapshotTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 position(bad)
 
+    def test_position_summary(self):
+        def saved(chapter=2, page=4, sequence=8):
+            payload = struct.pack("<4s7I", b"WRP2", 57, 21, chapter, 3, page, 5, sequence)
+            return payload + struct.pack("<I", zlib.crc32(payload))
+        self.assertEqual(position(saved()), (57, 21))
+        for bad in (saved(0), saved(4), saved(page=6), saved(sequence=0), saved()[:-1],
+                    saved() + b"x", saved()[:20] + saved(page=3)[20:24] + saved()[24:]):
+            with self.assertRaises(ValueError):
+                position(bad)
+
     def test_wrc_and_epub_validation(self):
         def make_zip(entries):
             buf = io.BytesIO()

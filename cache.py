@@ -60,11 +60,17 @@ def validate_text(data):
 
 
 def position(data):
-    if len(data) != 16:
+    if len(data) not in (16, 36):
         raise ValueError("Incomplete position")
-    magic, uid, offset, crc = struct.unpack("<4sIII", data)
-    if magic != b"WRP1" or uid > 0x7fffffff or offset >= MAX_CHAPTER or zlib.crc32(data[:12]) != crc:
+    magic, uid, offset = struct.unpack_from("<4sII", data)
+    crc, = struct.unpack_from("<I", data, len(data) - 4)
+    if (magic != (b"WRP2" if len(data) == 36 else b"WRP1") or uid > 0x7fffffff
+            or offset >= MAX_CHAPTER or zlib.crc32(data[:-4]) != crc):
         raise ValueError("Invalid position")
+    if magic == b"WRP2":
+        chapter, chapters, page, pages, seq = struct.unpack_from("<5I", data, 12)
+        if not (0 < chapter <= chapters <= 16384 and 0 < page <= pages <= MAX_CHAPTER and seq):
+            raise ValueError("Invalid position summary")
     return uid, offset
 
 
