@@ -1,14 +1,19 @@
 """Virtual Wi-Fi and a private FAT16 card shared by online/offline boots."""
+import argparse
+import fcntl
 from ipaddress import IPv4Address
 import json
 import os
 from pathlib import Path
+import plistlib
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
 SSID, PASSWORD = "Metalio-Sim", "virtual-470"
 SETTINGS = Path("metalio/e-ink/settings")
+FONTS_TTF = Path("metalio/e-ink/fonts_ttf")
 CARD_SIZE = 24 * 1024 * 1024
 
 
@@ -82,3 +87,52 @@ def peripherals(out, fresh, offline):
     # observe a disconnected station to select its offline code path.
     return ["--net", net, "--sd", card(out), "--wifi-ssid", "Metalio-Offline" if offline else SSID,
             "--wifi-password", PASSWORD, "--wifi-auth", "wpa2-psk"]
+
+
+def install_font(out, font_path):
+    """Copy a .ttf/.otf font into metalio/e-ink/fonts_ttf/ on an existing or new SD image."""
+    src = Path(font_path).expanduser().resolve()
+    if not src.is_file() or src.suffix.lower() not in (".ttf", ".otf"):
+        raise ValueError(f"Unsupported font file: {font_path}")
+    if sys.platform != "darwin":
+        raise RuntimeError("Direct SD image font installation requires macOS hdiutil")
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    with (out / ".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Close the running simulator before installing fonts.")
+        image = card(out)
+        with TemporaryDirectory(prefix="metalio-mnt-") as mnt:
+            res = subprocess.run(
+                ["/usr/bin/hdiutil", "attach", "-imagekey", "diskimage-class=CRawDiskImage",
+                 "-nobrowse", "-plist", "-mountpoint", mnt, str(image)],
+                check=True, capture_output=True,
+            )
+            plist = plistlib.loads(res.stdout)
+            dev = next((e["dev-entry"] for e in plist.get("system-entities", []) if "dev-entry" in e), None)
+            try:
+                dest_dir = Path(mnt) / FONTS_TTF
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                dest = dest_dir / src.name
+                need = src.stat().st_size - (dest.stat().st_size if dest.exists() else 0)
+                free = shutil.disk_usage(mnt).free
+                if need > free:
+                    raise RuntimeError(f"Not enough space on virtual SD ({free // 1024} KiB free)")
+                with src.open("rb") as fin, dest.open("wb") as fout:
+                    shutil.copyfileobj(fin, fout, 1024 * 1024)
+                for dot in dest_dir.glob("._*"):
+                    dot.unlink(missing_ok=True)
+            finally:
+                subprocess.run(["/usr/bin/hdiutil", "detach", dev or mnt], check=True, capture_output=True)
+    return src.name, src.stat().st_size
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Manage the simulator virtual SD card.")
+    parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "out/live")
+    parser.add_argument("--install-font", type=Path, required=True)
+    args = parser.parse_args()
+    name, size = install_font(args.out, args.install_font)
+    print(f"已安装字体 {name} ({size / (1024 * 1024):.2f} MiB) 到 {args.out / 'sdcard.img'}")

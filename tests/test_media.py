@@ -79,3 +79,11 @@ class MediaTest(unittest.TestCase):
             board = devices(FT6336U())
             self.assertEqual(board[0x51].transact(b"\x02", 7), bytes.fromhex("49 35 18 27 00 12 26"))
         self.assertNotIn(0x51, devices(FT6336U(), rtc=False))
+
+    def test_install_font_validation(self):
+        bad = self.out / "notes.txt"
+        bad.write_text("not a font", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            media.install_font(self.out, bad)
+        with self.assertRaises(ValueError):
+            media.install_font(self.out, self.out / "missing.ttf")

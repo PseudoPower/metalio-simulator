@@ -1,9 +1,11 @@
+import io
 import struct
 import unittest
+import zipfile
 import zlib
 from unittest.mock import Mock
 
-from cache import Card, snapshot, position, validate_text
+from cache import Card, snapshot, position, validate_text, validate_zip_archive
 
 
 class SnapshotTest(unittest.TestCase):
@@ -60,3 +62,26 @@ class SnapshotTest(unittest.TestCase):
         for bad in (mark[:-1], mark + b"x", mark[:-1] + bytes([mark[-1] ^ 1])):
             with self.assertRaises(ValueError):
                 position(bad)
+
+    def test_wrc_and_epub_validation(self):
+        def make_zip(entries):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+                for name, data in entries:
+                    zf.writestr(name, data)
+            return buf.getvalue()
+
+        wrc = make_zip([("OEBPS/c1.xhtml", b"<html><body><p>ok</p></body></html>")])
+        validate_zip_archive(wrc, "wrc")
+        with self.assertRaises(ValueError):
+            validate_zip_archive(wrc, "epub")
+        with self.assertRaises(ValueError):
+            validate_zip_archive(wrc[:-4], "wrc")
+        epub = make_zip([
+            ("mimetype", b"application/epub+zip"),
+            ("META-INF/container.xml", b"<container/>"),
+            ("OEBPS/content.opf", b"<package/>"),
+        ])
+        validate_zip_archive(epub, "epub")
+        with self.assertRaises(ValueError):
+            validate_zip_archive(epub, "wrc")

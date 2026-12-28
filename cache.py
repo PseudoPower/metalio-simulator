@@ -1,12 +1,14 @@
 """Read only the virtual FAT16 volume. Never extract files or print identifiers."""
 from dataclasses import dataclass
+import io
 import json
 from pathlib import Path
 import re
 import struct
+import zipfile
 import zlib
 
-from media import CARD_SIZE, SETTINGS
+from media import CARD_SIZE, FONTS_TTF, SETTINGS
 
 
 @dataclass
@@ -20,9 +22,31 @@ class Counts:
     backups: int = 0
     cached_chapters: int = 0
     positions: int = 0
+    wrc_chapters: int = 0
+    epubs: int = 0
+    fonts: int = 0
 
 
 MAX_CHAPTER = 512 * 1024
+
+
+def validate_zip_archive(data, kind):
+    """Validate a libweread .wrc chapter container or whole-book .epub archive."""
+    if len(data) < 22:
+        raise ValueError("Truncated ZIP")
+    try:
+        with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+            if zf.testzip() is not None:
+                raise ValueError("Corrupt ZIP member")
+            names = set(zf.namelist())
+    except zipfile.BadZipFile as exc:
+        raise ValueError("Invalid ZIP") from exc
+    if kind == "wrc":
+        if not any(re.fullmatch(r"OEBPS/c[0-9]+\.xhtml", n) for n in names):
+            raise ValueError("Missing chapter XHTML in .wrc")
+    elif kind == "epub":
+        if not {"mimetype", "META-INF/container.xml", "OEBPS/content.opf"}.issubset(names):
+            raise ValueError("Incomplete EPUB package")
 
 
 def validate_text(data):
@@ -128,6 +152,12 @@ class Card:
 
     def counts(self):
         stats = Counts()
+        fonts_dir = self.root
+        for name in FONTS_TTF.parts:
+            fonts_dir = self.folder(fonts_dir, name)
+        stats.fonts = sum(1 for n, meta in fonts_dir.items()
+                          if len(meta) == 3 and not meta[0] and meta[2]
+                          and not n.startswith(".") and n.endswith((".ttf", ".otf")))
         base = self.root
         for name in (SETTINGS / "system/weread").parts:
             base = self.folder(base, name)
@@ -145,6 +175,10 @@ class Card:
                     kind = "catalog"
                 elif re.fullmatch(r"ch-[0-9a-f]{32}-[0-9]+\.wrt", name):
                     kind = "text"
+                elif re.fullmatch(r"[0-9a-f]{32}\.wrc", name):
+                    kind = "wrc"
+                elif re.fullmatch(r"[0-9a-f]{32}\.epub", name):
+                    kind = "epub"
                 elif re.fullmatch(r"pos-[0-9a-f]{32}\.wrp", name):
                     kind = "position"
                 else:
@@ -159,6 +193,8 @@ class Card:
                             raise ValueError("Truncated file")
                         if kind == "text":
                             validate_text(data[:size])
+                        elif kind in ("wrc", "epub"):
+                            validate_zip_archive(data[:size], kind)
                         elif kind == "position":
                             position(data[:size])
                         else:
@@ -171,6 +207,11 @@ class Card:
                         stats.books += rows
                     elif kind == "text":
                         stats.cached_chapters += 1
+                    elif kind == "wrc":
+                        stats.cached_chapters += 1
+                        stats.wrc_chapters += 1
+                    elif kind == "epub":
+                        stats.epubs += 1
                     elif kind == "position":
                         stats.positions += 1
                     else:
@@ -189,7 +230,8 @@ if __name__ == "__main__":
     stats = Card(path).counts()
     print(f"书架 {stats.shelves} 份，共 {stats.books} 本书，目录 {stats.catalogs} 份，"
           f"共 {stats.chapters} 章，封面文件 {stats.covers} 个。")
-    print(f"已缓存正文 {stats.cached_chapters} 章，已保存进度 {stats.positions} 份。")
+    print(f"已缓存正文 {stats.cached_chapters} 章（含图文 .wrc {stats.wrc_chapters} 章），"
+          f"完整 EPUB {stats.epubs} 本，已保存进度 {stats.positions} 份，外置字体 {stats.fonts} 个。")
     print(f"使用备份 {stats.backups} 份，损坏 {stats.invalid} 份。")
     if stats.invalid or not stats.shelves:
         raise SystemExit("未检测到完整书架，或存在损坏的快照。")
