@@ -60,19 +60,39 @@ class Reader:
         self.flash, self.elf = merge(build.resolve(), self.out)
         self.symbols = symbols(self.elf)
         self.nvs = self.out / "settings.bin"
-        # Only this firmware's virtual 16 KiB NVS partition can cross launches.
+        self.user_font_file = self.out / "user_font.bin"
+        self.user_font_region = None
+        # Inspect partition table for NVS (16 KiB dual-slot or 24 KiB single-slot) and optional user_font.
         with self.flash.open("r+b") as f:
             f.seek(0x8000)
-            entry = f.read(32)
-            require(entry[12:16] == b"nvs\0" and
-                    int.from_bytes(entry[4:8], "little") == NVS_OFFSET and
-                    int.from_bytes(entry[8:12], "little") == NVS_SIZE,
+            table_bytes = f.read(0xc00)
+            parts = {}
+            for pos in range(0, len(table_bytes), 32):
+                entry = table_bytes[pos:pos + 32]
+                if entry[:2] != b"\xaa\x50":
+                    break
+                name = entry[12:28].split(b"\x00", 1)[0].decode("ascii", "replace")
+                parts[name] = (entry[2], entry[3],
+                               int.from_bytes(entry[4:8], "little"),
+                               int.from_bytes(entry[8:12], "little"))
+            require("nvs" in parts and parts["nvs"][2] == NVS_OFFSET and
+                    parts["nvs"][3] in (NVS_SIZE, 0x6000),
                     "Unexpected NVS partition")
+            self.nvs_size = parts["nvs"][3]
+            if "user_font" in parts and parts["user_font"][:2] == (1, 0x41):
+                self.user_font_region = (parts["user_font"][2], parts["user_font"][3])
             if not fresh and self.nvs.exists():
                 data = self.nvs.read_bytes()
-                require(len(data) == NVS_SIZE, "Unexpected settings size")
+                require(len(data) in (self.nvs_size, NVS_SIZE) and len(data) <= self.nvs_size,
+                        "Unexpected settings size")
                 f.seek(NVS_OFFSET)
                 f.write(data)
+            if not fresh and self.user_font_region and self.user_font_file.exists():
+                uf = self.user_font_file.read_bytes()
+                uf_off, uf_cap = self.user_font_region
+                require(len(uf) <= uf_cap, "Unexpected user_font.bin size")
+                f.seek(uf_off)
+                f.write(uf)
         self.touch = FT6336U()
         self.frames = queue.SimpleQueue()
         self.errors = queue.SimpleQueue()
@@ -133,8 +153,22 @@ class Reader:
         if not self.fresh and status == 0 and self.touch.reads:
             with self.flash.open("rb") as f:
                 f.seek(NVS_OFFSET)
-                data = f.read(NVS_SIZE)
-            require(len(data) == NVS_SIZE, "Truncated saved flash")
-            temp = self.nvs.with_suffix(".tmp")
-            temp.write_bytes(data)
-            temp.replace(self.nvs)
+                data = f.read(self.nvs_size)
+                require(len(data) == self.nvs_size, "Truncated saved flash")
+                temp = self.nvs.with_suffix(".tmp")
+                temp.write_bytes(data)
+                temp.replace(self.nvs)
+                if self.user_font_region:
+                    uf_off, uf_cap = self.user_font_region
+                    f.seek(uf_off)
+                    hdr = f.read(4096)
+                    if len(hdr) == 4096 and hdr[:8] == b"MRFONT1\x00":
+                        payload_size = int.from_bytes(hdr[20:24], "little")
+                        if 0 < payload_size <= uf_cap - 4096:
+                            payload = f.read(payload_size)
+                            if len(payload) == payload_size:
+                                uf_tmp = self.user_font_file.with_suffix(".tmp")
+                                uf_tmp.write_bytes(hdr + payload)
+                                uf_tmp.replace(self.user_font_file)
+                    elif self.user_font_file.exists():
+                        self.user_font_file.unlink()

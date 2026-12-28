@@ -27,12 +27,14 @@ def sha256(path):
 
 
 def merge(build, out):
-    require((build / "board-profile.txt").read_text().strip() == "470-reader",
-            "Expected the 470-reader build directory")
+    profile = (build / "board-profile.txt").read_text().strip()
+    require(profile in ("470-reader", "470-reader-single"),
+            "Expected the 470-reader or 470-reader-single build directory")
+    expected_offset = 0x20000 if profile == "470-reader-single" else 0x80000
     args = json.loads((build / "flasher_args.json").read_text())
     require(args["extra_esptool_args"]["chip"] == "esp32s31"
             and args["flash_settings"]["flash_size"] == "16MB"
-            and int(args["app"]["offset"], 0) == 0x80000, "Unexpected 470-reader layout")
+            and int(args["app"]["offset"], 0) == expected_offset, f"Unexpected {profile} layout")
     app = build / args["app"]["file"]
     elf = app.with_suffix(".elf")
     # ESP-IDF app descriptor at offset 0x20, app_elf_sha256 at +0x90.
@@ -46,7 +48,7 @@ def merge(build, out):
                    cwd=build, check=True)
     require(flash.stat().st_size == 16 * 1024 * 1024, "Unexpected flash size")
     with flash.open("rb") as f:
-        f.seek(0x80000)
+        f.seek(expected_offset)
         require(f.read(app.stat().st_size) == app.read_bytes(), "Unexpected app in merged image")
     return flash, elf
 

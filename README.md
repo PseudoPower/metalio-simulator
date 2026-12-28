@@ -62,7 +62,8 @@ make cache
 - 首次运行使用相邻的 `../weread-firmware/build/470-reader` 及其引用的字库，下载并校验模拟器和通信工具。首次制卡还需 ESP-IDF 6.1 及其 Python 环境，默认 `IDF_PATH=~/esp/v6.1`。其他位置可用 `make login IDF_PATH=/path/to/esp-idf PYTHON=/path/to/python`。已安装工具并创建卡后可断网启动。
 - [media.py](media.py) 用 ESP-IDF 的 `fatfsgen.py` 初始化 24 MiB FAT16 镜像并写入 `metalio/e-ink/settings/wificonfig.json`。Mac 首次制卡时会用 `fsck_msdos` 规范新卷的父目录标记。已存在的卡直接复用，不自动修复或重新格式化。
 - 联网模式使用 esp-emu 的用户态网络和模拟 WPA2 热点 `Metalio-Sim`，固件可访问网络。固件自行校时并验证 HTTPS 证书，Mac 提供启动时的 PCF8563 时钟。地址解析优先使用 Mac 配置中的 IPv4 DNS。如果日志有 IPv6 DNS 转发错误，可以用 `METALIO_DNS` 指定可用的 IPv4 解析器地址。断网模式同时更换模拟热点名和启用 `restrict=yes`，让固件的 Wi-Fi 保持未连接。单独的 `restrict=yes` 仍允许 DNS。
-- 普通窗口共用 `out/live/`，包括 `sdcard.img`、模拟 Flash `reader.bin`、退出时写出的 16 KiB NVS `settings.bin`、串口日志和手动截图。它们可能包含登录凭据、书架、正文和本地进度，**未加密，请勿分享或提交**。本目录已排除在 Git 之外。固件的「退出登录」保留卡上缓存。独立引导使用 `out/fresh/`。
+- 普通窗口共用 `out/live/`，包括 `sdcard.img`、模拟 Flash `reader.bin`、退出时写出的 NVS `settings.bin`（双槽 16 KiB / 单槽 24 KiB）、单槽版烧入的 ROM 字库 `user_font.bin`、串口日志和手动截图。它们可能包含登录凭据、书架、正文和本地进度，**未加密，请勿分享或提交**。本目录已排除在 Git 之外。固件的「退出登录」保留卡上缓存。独立引导使用 `out/fresh/`。
+- 如需在模拟器中运行单槽主力版（`470-reader-single`，含 10 MiB `user_font` 分区与「SD 字体烧入 ROM」功能），可指定 `BUILD=../weread-firmware/build/470-reader-single`，例如 `make weread BUILD=../weread-firmware/build/470-reader-single`。
 - [cache.py](cache.py) 只读检查本项目生成的镜像，按账号目录汇总，不输出账号、书名、章节名或令牌。它核对 JSONL 头、行数和逐行 CRC32，检查 `.wrt` 正文与 `.wrp` 进度记录（WRP1 和 WRP2）的长度、格式和 CRC32，校验 `.wrc` 章节容器与整书 `.epub` 的 ZIP 完整性及必需成员，并统计 `metalio/e-ink/fonts_ttf/` 下的外置字体文件，按固件顺序尝试原文件和 `.bak`。封面统计为非空 `.img` 文件数。写入中可能看到中间状态，建议在关闭窗口后检查。
 
 ### 窗口操作
