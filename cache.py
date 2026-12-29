@@ -8,7 +8,7 @@ import struct
 import zipfile
 import zlib
 
-from media import CARD_SIZE, FONTS_TTF, SETTINGS
+from media import CARD_SIZE, FONTS_TTF, SETTINGS, WEREAD
 
 
 @dataclass
@@ -25,6 +25,8 @@ class Counts:
     wrc_chapters: int = 0
     epubs: int = 0
     fonts: int = 0
+    pending: int = 0
+    conflicts: int = 0
 
 
 MAX_CHAPTER = 512 * 1024
@@ -60,18 +62,40 @@ def validate_text(data):
 
 
 def position(data):
-    if len(data) not in (16, 36):
+    formats = {16: b"WRP1", 36: b"WRP2", 44: b"WRP3"}
+    if len(data) not in formats:
         raise ValueError("Incomplete position")
     magic, uid, offset = struct.unpack_from("<4sII", data)
     crc, = struct.unpack_from("<I", data, len(data) - 4)
-    if (magic != (b"WRP2" if len(data) == 36 else b"WRP1") or uid > 0x7fffffff
+    if (magic != formats[len(data)] or uid > 0x7fffffff
             or offset >= MAX_CHAPTER or zlib.crc32(data[:-4]) != crc):
         raise ValueError("Invalid position")
-    if magic == b"WRP2":
+    if magic == b"WRP3" and struct.unpack_from("<q", data, 32)[0] < 0:
+        raise ValueError("Invalid position timestamp")
+    if magic in (b"WRP2", b"WRP3"):
         chapter, chapters, page, pages, seq = struct.unpack_from("<5I", data, 12)
         if not (0 < chapter <= chapters <= 16384 and 0 < page <= pages <= MAX_CHAPTER and seq):
             raise ValueError("Invalid position summary")
     return uid, offset
+
+
+def sync_flags(data):
+    """Validate the firmware's write-ahead record without exposing reading data."""
+    if len(data) != 92 or data[:4] != b"WRQ1":
+        raise ValueError("Invalid queue length or magic")
+    fields = struct.unpack("<23I", data)
+    if fields[-1] != zlib.crc32(data[:-4]):
+        raise ValueError("Invalid queue checksum")
+    # WRQ1 starts with the same position and 64-bit timestamp as WRP3.
+    mark = b"WRP3" + data[4:40]
+    _, offset = position(mark + struct.pack("<I", zlib.crc32(mark)))
+    flags, units, chapter, percent, overall, seconds, uid, _, start, cloud_percent, _, high = fields[10:22]
+    if (flags > 15 or (flags & 2 and not flags & 1) or units > offset or
+            not 0 < chapter <= 0x7fffffff or percent > 100 or (overall > 100 and overall != 0xffffffff)
+            or seconds > 600 or (uid > 0x7fffffff and uid != 0xffffffff) or start > 0x7fffffff
+            or cloud_percent > 100 or high > 0x7fffffff):
+        raise ValueError("Invalid queue fields")
+    return bool(flags & 1), bool(flags & 2)
 
 
 def snapshot(data, kind):
@@ -165,8 +189,13 @@ class Card:
                           if len(meta) == 3 and not meta[0] and meta[2]
                           and not n.startswith(".") and n.endswith((".ttf", ".otf")))
         base = self.root
-        for name in (SETTINGS / "system/weread").parts:
+        for name in WEREAD.parts:
             base = self.folder(base, name)
+        if not base:
+            legacy = self.root
+            for name in (SETTINGS / "system/weread").parts:
+                legacy = self.folder(legacy, name)
+            base = legacy
         for account in base:
             if not re.fullmatch("[0-9a-f]{32}", account):
                 continue
@@ -187,6 +216,8 @@ class Card:
                     kind = "epub"
                 elif re.fullmatch(r"pos-[0-9a-f]{32}\.wrp", name):
                     kind = "position"
+                elif re.fullmatch(r"pos-[0-9a-f]{32}\.wrq", name):
+                    kind = "queue"
                 else:
                     continue
                 for suffix in ("", ".bak"):
@@ -203,6 +234,8 @@ class Card:
                             validate_zip_archive(data[:size], kind)
                         elif kind == "position":
                             position(data[:size])
+                        elif kind == "queue":
+                            pending, conflict = sync_flags(data[:size])
                         else:
                             rows = snapshot(data[:size], kind)
                     except ValueError:
@@ -220,6 +253,9 @@ class Card:
                         stats.epubs += 1
                     elif kind == "position":
                         stats.positions += 1
+                    elif kind == "queue":
+                        stats.pending += pending
+                        stats.conflicts += conflict
                     else:
                         stats.catalogs += 1
                         stats.chapters += rows
@@ -238,6 +274,7 @@ if __name__ == "__main__":
           f"共 {stats.chapters} 章，封面文件 {stats.covers} 个。")
     print(f"已缓存正文 {stats.cached_chapters} 章（含图文 .wrc {stats.wrc_chapters} 章），"
           f"完整 EPUB {stats.epubs} 本，已保存进度 {stats.positions} 份，外置字体 {stats.fonts} 个。")
+    print(f"待同步 {stats.pending} 本，其中冲突 {stats.conflicts} 本。")
     print(f"使用备份 {stats.backups} 份，损坏 {stats.invalid} 份。")
     if stats.invalid or not stats.shelves:
         raise SystemExit("未检测到完整书架，或存在损坏的快照。")

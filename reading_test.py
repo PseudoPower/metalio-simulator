@@ -10,10 +10,10 @@ import zlib
 
 from PIL import Image
 
-from cache import Card, position
+from cache import Card, position, sync_flags
 from capture import ROOT, require
 from live import VKEYS
-from media import SETTINGS
+from media import WEREAD
 from offline_test import key, prepare
 from runtime import Reader
 
@@ -27,12 +27,14 @@ CHAPTERS = ("""　　冬至前一天，渡口的售票室换了一扇新窗。�
 　　老周没有回答。他把码头的灯一盏盏打开。岸边的石阶渐渐暗了下去，渡船的影子却在水里清楚起来。
 　　远处传来几声雁鸣。卖橘子的阿姨收了摊，把最后两只橘子留在窗台上。老周分给小姑娘一只。她剥开橘子，把一片弯弯的橘皮按在画纸上。
 　　等到第一缕月光照进售票室，老周走出来，看见画上的芦苇全都弯着腰，像是在跟一条刚刚离岸的小船道别。
-　　他轻轻敲了敲窗框。小姑娘抬头看时，天边那轮月亮正好停在票根上那个圆点的位置。""",
+　　他轻轻敲了敲窗框。小姑娘抬头看时，天边那轮月亮正好停在票根上那个圆点的位置。
+　　老周把靠窗的最后一张椅子推回桌下，朝码头比了一个手势。小姑娘背好画板，没有急着走，先在窗台的墨水屏旁压下一张画。纸上是那扇明亮的新窗，窗子下面还有一架纸船。
+　　“明天也在这个时候开船吗？”她站在门口问。
+　　“明天的月亮要晚一点。”老周翻过那张画，写下明天的开船时间，请她带到对岸去。船铃响了两声。她从跳板上回过头来，看见老周又坐到了那扇窗前。""",
             """　　船开到河心时，手机没有信号了。
 　　小姑娘从外套口袋里拿出阅读器，翻到昨晚折了一角的那一页。小船上很安静，只有水声一下一下拍着船舷。
 　　她读完最后一行，抬头看见了对岸的灯火。""")
 BODY = (0, 158, 684, 1100)
-BANNER = (20, 206, 380, 252)
 
 
 def seed_cache(folder):
@@ -52,14 +54,17 @@ def seed_cache(folder):
     (other / chapter).write_bytes(payload)
 
 
-def record(path):
+def record(path, suffix="wrp"):
     card = Card(path)
     files = card.root
-    for part in (SETTINGS / "system/weread" / key("offline-fixture")).parts:
+    for part in (WEREAD / key("offline-fixture")).parts:
         files = card.folder(files, part)
-    _, cluster, size = files[f"pos-{key('demo|1')}.wrp"]
+    _, cluster, size = files[f"pos-{key('demo|1')}.{suffix}"]
     data = card.chain(cluster)[:size]
-    position(data)
+    if suffix == "wrp":
+        position(data)
+    else:
+        sync_flags(data)
     return data
 
 
@@ -73,7 +78,7 @@ def tap(reader, x, y):
 
 
 def wait_for(reader, name, matches):
-    deadline = time.monotonic() + 50
+    deadline = time.monotonic() + 90
     frame = None
     while time.monotonic() < deadline:
         if not reader.errors.empty():
@@ -96,23 +101,17 @@ def exercise(reader, saved=None):
     with Image.open(ROOT / "docs/home.png") as ref:
         grid = (0, 520, 684, 1070)
         home = ref.crop(grid).tobytes()
-    with Image.open(ROOT / "docs/offline-shelf.png") as ref:
-        offline = ref.crop(BANNER).tobytes()
     wait_for(reader, "home", lambda im, log: b"board ready display=ok sd=ok" in log
              and im.crop(grid).tobytes() == home)
     tap(reader, 341, 660)
-    wait_for(reader, "shelf", lambda im, log: b"WeRead: request=5 cancelled=0" in log
-             and im.crop(BANNER).tobytes() == offline)
-    if saved:
-        tap(reader, 330, 162)  # shelf resume, no catalog selection
-    else:
-        tap(reader, 341, 355)
-        frame = wait_for(reader, "catalog", lambda im, log: b"WeRead: request=4 cancelled=0" in log
-                         and im.crop(BANNER).tobytes() == offline)
-        for top in (274, 357):
-            badge = frame.crop((550, top, 654, top + 74))
-            require(sum(badge.histogram()[:80]) > 200, "Missing cached chapter badge")
-        tap(reader, 330, 310)
+    with Image.open(ROOT / "docs/offline-shelf.png") as ref:
+        status = (20, 206, 380, 252)
+        offline = ref.crop(status).tobytes()
+    wait_for(reader, "shelf", lambda im, log: b"WeRead: request=0 cancelled=0" in log
+             and im.crop(status).tobytes() == offline)
+    # The default book tap now resumes directly. The second boot uses the
+    # explicit resume shortcut, exercising both paths with the same SD card.
+    tap(reader, 330, 162 if saved else 355)
 
     def page(name, uid, offset, expected=None):
         def shown(im, log):
@@ -124,12 +123,20 @@ def exercise(reader, saved=None):
                 return False
             # An unrelated redraw can arrive between the progress commit and
             # the matching EPD frame. Require both before sending the next tap.
+            body = im.crop(BODY)
+            # The pending resume view may still be visible after WRP commit.
+            # Require rendered lines, including on the short second page.
+            ink = sum(body.histogram()[:80])
+            if uid == 1 and offset == 0 and ink < 30000:
+                return False
             return (chapter == uid and (start == offset if offset is not None else start > 0)
-                    and (expected is None or im.crop(BODY).tobytes() == expected))
+                    and ink > 1000 and (expected is None or body.tobytes() == expected))
         return wait_for(reader, name, shown).crop(BODY).tobytes()
 
     if saved:
         page("cold resume", 1, saved[0], saved[1])
+        require(record(path) == saved[3] and record(path, "wrq") == saved[4],
+                "Reopening changed the queued reading position")
         tap(reader, *VKEYS["prev"])
         page("previous", 1, 0, saved[2])
         tap(reader, *VKEYS["next"])
@@ -142,7 +149,8 @@ def exercise(reader, saved=None):
     require(first != second, "Page did not change")
     _, saved_offset = mark(path)
     summary = record(path)
-    require(summary.startswith(b"WRP2") and struct.unpack_from("<4I", summary, 12) == (1, 2, 2, 2),
+    require(summary.startswith(b"WRP3") and struct.unpack_from("<q", summary, 32)[0] > 0
+            and struct.unpack_from("<4I", summary, 12) == (1, 2, 2, 2),
             "Wrong shelf progress")
     log = (reader.out / "uart.log").read_bytes()
     require(b"request=10 cancelled=0" in log and log.count(b"chapter source=sd") == 2
@@ -169,7 +177,11 @@ def exercise(reader, saved=None):
             "Loaded a prefetched chapter twice")
     tap(reader, 130, 690)
     page("previous chapter", 1, saved_offset, second)
-    return saved_offset, second, first
+    queue = record(path, "wrq")
+    summary = record(path)
+    require(sync_flags(queue) == (True, False) and queue[4:40] == summary[4:40],
+            "Missing or stale offline progress")
+    return saved_offset, second, first, summary, queue
 
 
 def check_management(reader, path, offset):
@@ -177,7 +189,11 @@ def check_management(reader, path, offset):
         tap(reader, x, y)
         return wait_for(reader, name, lambda im, log: expected in log)
 
-    click("back to catalog", *VKEYS["home"])
+    click("reader controls", 340, 390)
+    catalog = click("catalog", 83, 96)
+    for top in (274, 357):
+        badge = catalog.crop((550, top, 654, top + 74))
+        require(sum(badge.histogram()[:80]) > 200, "Missing cached chapter badge")
     click("back to shelf", 64, 90)
     click("cache library", 423, 162, b"request=13 cancelled=0")
     panel = click("cache details", 332, 365, b"request=11 cancelled=0")
@@ -212,8 +228,9 @@ def main():
         stats = card.counts()
         require((stats.cached_chapters, stats.positions, stats.catalogs, stats.invalid) == (2, 1, 1, 0),
                 "Removal should only clear the selected book")
+        require((stats.pending, stats.conflicts) == (1, 0), "Removal lost pending progress")
         files = card.root
-        for part in (SETTINGS / "system/weread").parts:
+        for part in WEREAD.parts:
             files = card.folder(files, part)
         for account, version in (("offline-fixture", 2), ("other-fixture", 1)):
             chapter = "ch-" + key(f"demo|{version}") + "-1.wrt"

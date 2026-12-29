@@ -5,7 +5,7 @@ import zipfile
 import zlib
 from unittest.mock import Mock
 
-from cache import Card, snapshot, position, validate_text, validate_zip_archive
+from cache import Card, snapshot, position, sync_flags, validate_text, validate_zip_archive
 
 
 class SnapshotTest(unittest.TestCase):
@@ -72,6 +72,42 @@ class SnapshotTest(unittest.TestCase):
                     saved() + b"x", saved()[:20] + saved(page=3)[20:24] + saved()[24:]):
             with self.assertRaises(ValueError):
                 position(bad)
+
+    def test_wrp3_time_and_backup_precedence(self):
+        def mark(t, uid=57, page=4, seq=8, magic=b"WRP3"):
+            payload = struct.pack("<4s7IQ", magic, uid, 21, 2, 3, page, 5, seq, t)
+            return payload + struct.pack("<I", zlib.crc32(payload))
+        for t in (0, 1, 1735000000, 2**32 + 10, 2**63-1):
+            self.assertEqual(position(mark(t)), (57, 21))
+        good = mark(1735000000)
+        broken = good[:39] + bytes([good[39] ^ 1]) + good[40:]
+        for bad in (broken, good[:-1], good + b"x", mark(2**63), mark(1, uid=2**31),
+                    mark(1, magic=b"WRP2"), mark(1, page=0), mark(1, seq=0)):
+            with self.assertRaises(ValueError):
+                position(bad)
+        card = object.__new__(Card)
+        card.root = {}
+        name = "pos-" + "b"*32 + ".wrp"
+        files = {name: (False, 3, 44), name+".bak": (False, 4, 44)}
+        card.folder = lambda base, n: files if n == "a"*32 else ({"a"*32: ()} if n == "weread" else {})
+        card.chain = Mock(return_value=good)
+        self.assertEqual(card.counts().backups, 0)
+        card.chain.assert_called_once_with(3)
+        card.chain = Mock(side_effect=[broken, good])
+        stats = card.counts()
+        self.assertEqual((stats.positions, stats.invalid, stats.backups), (1, 0, 1))
+
+    def test_pending_and_conflict_records(self):
+        def queue(flags, units=7):
+            payload = struct.pack("<4s21I", b"WRQ1", 57, 21, 2, 3, 4, 5, 8, 30, 0,
+                                  flags, units, 2, 30, 50, 7, 57, 2, 1, 1, 12, 0)
+            return payload + struct.pack("<I", zlib.crc32(payload))
+        self.assertEqual(sync_flags(queue(12)), (False, False))
+        self.assertEqual(sync_flags(queue(1)), (True, False))
+        self.assertEqual(sync_flags(queue(15)), (True, True))
+        for bad in (queue(2), queue(16), queue(1, 25), queue(1)[:-1], queue(3)[:-4]+queue(1)[-4:]):
+            with self.assertRaises(ValueError):
+                sync_flags(bad)
 
     def test_wrc_and_epub_validation(self):
         def make_zip(entries):

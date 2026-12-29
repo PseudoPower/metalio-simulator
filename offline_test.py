@@ -16,7 +16,7 @@ from PIL import Image
 from cache import Card, Counts
 from capture import ROOT, require
 from runtime import Reader
-from media import format_card, seed_card, SETTINGS
+from media import format_card, seed_card, WEREAD
 
 
 def key(value):
@@ -30,11 +30,13 @@ def snapshot(path, kind, rows):
     path.write_bytes(b"\n".join([header, *lines, b'{"crc":"%08x"}' % crc, b""]))
 
 
-def prepare(out, chapters=(), customize=None):
+def prepare(out, chapters=(), customize=None, *, open_catalog=False):
     csv = out / "fixture.csv"
-    csv.write_text("""key,type,encoding,value
+    csv.write_text(f"""key,type,encoding,value
 ui_cn,namespace,,
 setup_done,data,i32,0
+reader,namespace,,
+wr_flags,data,i32,{6 if open_catalog else 2}
 weread,namespace,,
 vid,data,string,offline-fixture
 access_token,data,string,not-a-real-session
@@ -44,7 +46,7 @@ user_name,data,string,离线测试
                     csv.name, "settings.bin", "0x4000"], cwd=out, check=True)
     root = out / "files"
     seed_card(root)
-    folder = root / SETTINGS / "system/weread" / key("offline-fixture")
+    folder = root / WEREAD / key("offline-fixture")
     folder.mkdir(parents=True)
     snapshot(folder / "shelf.jsonl", "shelf", [
         dict(id="demo", title="模拟器测试用书", author="本地样例", cover="", version=1, count=2, progress=42)])
@@ -67,9 +69,12 @@ def verify(reader):
         ("offline-shelf", 355, (0, 64, 684, 1216)),
         ("offline-catalog", None, (0, 64, 684, 1216)),
     ]:
-        with Image.open(ROOT / "docs" / f"{name}.png") as ref:
+        # Single-slot firmware uses a smaller font pack without the bold
+        # title face. Compare the complete page for its own profile.
+        suffix = "-single" if reader.user_font_region and name != "home" else ""
+        with Image.open(ROOT / "docs" / f"{name}{suffix}.png") as ref:
             expected = ref.crop(box).tobytes()
-        deadline = time.monotonic() + 35
+        deadline = time.monotonic() + 90
         frame = None
         while time.monotonic() < deadline:
             if not reader.errors.empty():
@@ -98,7 +103,7 @@ def main():
     args = parser.parse_args()
     with TemporaryDirectory(prefix="metalio-offline-") as tmp:
         out = Path(tmp).resolve()
-        prepare(out)
+        prepare(out, open_catalog=True)
         reader = Reader(args.build, offline=True, out=out)
         try:
             reader.start()

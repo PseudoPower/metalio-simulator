@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 SSID, PASSWORD = "Metalio-Sim", "virtual-470"
 SETTINGS = Path("metalio/e-ink/settings")
 FONTS_TTF = Path("metalio/e-ink/fonts_ttf")
+WEREAD = Path("weread")
 CARD_SIZE = 24 * 1024 * 1024
 
 
