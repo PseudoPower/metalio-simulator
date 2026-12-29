@@ -16,7 +16,7 @@ setup:
 test:
 	"$(PYTHON)" -m unittest discover -s tests -v
 
-.PHONY: live fresh smoke weread login offline cache font offline-smoke reading-smoke wire
+.PHONY: live fresh smoke weread login offline cache font offline-smoke reading-smoke wrt-smoke wire
 fresh: WINDOW_ARGS = --fresh
 weread: WINDOW_ARGS = --stay
 login: WINDOW_ARGS = --stay --login
@@ -33,6 +33,9 @@ cache:
 font:
 	@test -n "$(FONT)" || { echo "用法: make font FONT=/path/to/font.ttf" >&2; exit 1; }
 	"$(PYTHON)" media.py --install-font "$(FONT)"
+
+wrt-smoke: setup wire
+	"$(PYTHON)" wrt_test.py --build "$(BUILD)"
 
 reading-smoke: setup wire
 	"$(PYTHON)" reading_test.py --build "$(BUILD)"

@@ -27,6 +27,9 @@ class Counts:
     fonts: int = 0
     pending: int = 0
     conflicts: int = 0
+    wrt_chapters: int = 0
+    verified_wrt: int = 0
+    wrz_chapters: int = 0
 
 
 MAX_CHAPTER = 512 * 1024
@@ -59,6 +62,20 @@ def validate_text(data):
     if (magic != b"WRT1" or not 0 < size <= MAX_CHAPTER or size != len(text) or
             crc != zlib.crc32(text) or b"\x00" in text or not text.decode("utf-8").strip("\ufeff \t\n\r\u3000")):
         raise ValueError("Invalid chapter")
+
+
+def validate_wrz(data, expected_uid=None):
+    if len(data) < 21 or data[:4] != b"WRZ1":
+        raise ValueError("Invalid WRZ header")
+    uid, fmt, flags, key_len, payload_len = struct.unpack_from("<iBBHI", data, 4)
+    if (uid < 0 or (expected_uid is not None and uid != expected_uid) or
+            fmt not in (1, 2) or flags > 1 or key_len >= 256 or
+            not 0 < payload_len <= 4 * 1024 * 1024 or
+            len(data) != 16 + key_len + payload_len + 4):
+        raise ValueError("Invalid WRZ layout")
+    crc, = struct.unpack_from("<I", data, len(data) - 4)
+    if zlib.crc32(data[:-4]) != crc:
+        raise ValueError("Invalid WRZ checksum")
 
 
 def position(data):
@@ -180,6 +197,33 @@ class Card:
         is_dir, cluster, _ = files.get(name, (False, 0, 0))
         return self.directory(self.chain(cluster)) if is_dir else {}
 
+    def account_files(self, base):
+        # Only visit the expected v2 directories. The legacy flat files remain
+        # visible on unconverted cards. Use relative names for version isolation.
+        files = dict(base)
+
+        def add(folder, prefix):
+            files.update((prefix + name, meta) for name, meta in folder.items() if not meta[0])
+
+        for part in ("covers", "progress"):
+            if part in base:
+                add(self.folder(base, part), part + "/")
+        if "books" in base:
+            books = self.folder(base, "books")
+            for book in books:
+                versions = self.folder(books, book)
+                for version in versions:
+                    if not re.fullmatch(r"v-?[0-9]+", version):
+                        continue
+                    folder = self.folder(versions, version)
+                    prefix = f"books/{book}/{version}/"
+                    add(folder, prefix)
+                    chapters = self.folder(folder, "chapters")
+                    for bucket in chapters:
+                        if bucket.isdecimal():
+                            add(self.folder(chapters, bucket), f"{prefix}chapters/{bucket}/")
+        return files
+
     def counts(self):
         stats = Counts()
         fonts_dir = self.root
@@ -199,12 +243,27 @@ class Card:
         for account in base:
             if not re.fullmatch("[0-9a-f]{32}", account):
                 continue
-            files = self.folder(base, account)
+            files = self.account_files(self.folder(base, account))
             stats.covers += sum(1 for n, (d, _, size) in files.items()
-                                if not d and size and re.fullmatch(r"[0-9a-f]{32}\.img", n))
+                                if not d and size and re.fullmatch(r"(?:[0-9a-f]{32}\.img|covers/[^/]+\.a2l8)", n))
             names = {n.removesuffix(".bak") for n in files}
+            counted = set()
+            indexes = {}
             for name in names:
-                if name == "shelf.jsonl":
+                chapter = re.fullmatch(r"(books/[^/]+/v-?[0-9]+/chapters/)([0-9]+)/([0-9]+)(?:\.wrt|t?\.wr[cz])", name)
+                if chapter:
+                    uid = int(chapter[3])
+                    if uid > 0x7fffffff or uid // 256 != int(chapter[2]):
+                        stats.invalid += 1
+                        continue
+                    kind = "text" if name.endswith(".wrt") else ("wrz" if name.endswith(".wrz") else "wrc")
+                elif re.fullmatch(r"books/[^/]+/v-?[0-9]+/toc\.jsonl", name):
+                    kind = "catalog"
+                elif re.fullmatch(r"books/[^/]+/v-?[0-9]+/book\.epub", name):
+                    kind = "epub"
+                elif re.fullmatch(r"progress/[^/]+-v-?[0-9]+\.wr[qp]", name):
+                    kind = "queue" if name.endswith(".wrq") else "position"
+                elif name == "shelf.jsonl":
                     kind = "shelf"
                 elif re.fullmatch(r"toc-[0-9a-f]{32}\.jsonl", name):
                     kind = "catalog"
@@ -230,6 +289,8 @@ class Card:
                             raise ValueError("Truncated file")
                         if kind == "text":
                             validate_text(data[:size])
+                        elif kind == "wrz":
+                            validate_wrz(data[:size], uid if chapter else None)
                         elif kind in ("wrc", "epub"):
                             validate_zip_archive(data[:size], kind)
                         elif kind == "position":
@@ -244,11 +305,23 @@ class Card:
                     if kind == "shelf":
                         stats.shelves += 1
                         stats.books += rows
-                    elif kind == "text":
-                        stats.cached_chapters += 1
-                    elif kind == "wrc":
-                        stats.cached_chapters += 1
-                        stats.wrc_chapters += 1
+                    elif kind in ("text", "wrc", "wrz"):
+                        identity = (chapter[1], uid) if chapter else name
+                        if identity not in counted:
+                            stats.cached_chapters += 1
+                            counted.add(identity)
+                        stats.wrc_chapters += kind == "wrc"
+                        stats.wrz_chapters += kind == "wrz"
+                        stats.wrt_chapters += kind == "text"
+                        if chapter and kind == "text" and not suffix:
+                            index = name.rsplit("/", 1)[0] + "/wrt.idx"
+                            if index in files:
+                                if index not in indexes:
+                                    _, start, length = files[index]
+                                    indexes[index] = self.chain(start)[:length]
+                                slot = uid % 256 * 12
+                                entry = indexes[index][slot:slot + 12]
+                                stats.verified_wrt += entry == struct.pack("<I", uid + 1) + data[4:12]
                     elif kind == "epub":
                         stats.epubs += 1
                     elif kind == "position":
@@ -272,7 +345,9 @@ if __name__ == "__main__":
     stats = Card(path).counts()
     print(f"书架 {stats.shelves} 份，共 {stats.books} 本书，目录 {stats.catalogs} 份，"
           f"共 {stats.chapters} 章，封面文件 {stats.covers} 个。")
-    print(f"已缓存正文 {stats.cached_chapters} 章（含图文 .wrc {stats.wrc_chapters} 章），"
+    print(f"已缓存正文 {stats.cached_chapters} 章，WRT {stats.wrt_chapters} 章"
+          f"（完整校验 {stats.verified_wrt} 章），WRC {stats.wrc_chapters} 章，"
+          f"原包 WRZ {stats.wrz_chapters} 章，"
           f"完整 EPUB {stats.epubs} 本，已保存进度 {stats.positions} 份，外置字体 {stats.fonts} 个。")
     print(f"待同步 {stats.pending} 本，其中冲突 {stats.conflicts} 本。")
     print(f"使用备份 {stats.backups} 份，损坏 {stats.invalid} 份。")

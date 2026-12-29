@@ -41,17 +41,20 @@ def seed_cache(folder):
     # An old bookmark and a cached chapter with a footnote from the rich reader.
     mark = struct.pack("<4sII", b"WRP1", 1, 0)
     (folder / f"pos-{key('demo|1')}.wrp").write_bytes(mark + struct.pack("<I", zlib.crc32(mark)))
-    with zipfile.ZipFile(folder / f"{key('chapter1|demo|1|1|2')}.wrc", "w") as archive:
+    chapter = folder / f"ch-{key('demo|1')}-1.wrt"
+    bucket = folder / "books/demo/v1/chapters/0"
+    bucket.mkdir(parents=True)
+    chapter.rename(bucket / "1.wrt")
+    with zipfile.ZipFile(bucket / "2.wrc", "w") as archive:
         note = '<img class="qqreader-footnote" alt="样例脚注"/>'
         archive.writestr("OEBPS/c2.xhtml", f"<html><body><p>{CHAPTERS[1]}{note}</p></body></html>")
     # Same book in a different version and same version in a different account.
-    chapter = f"ch-{key('demo|1')}-1.wrt"
-    payload = (folder / chapter).read_bytes()
-    (folder / (chapter + ".bak")).write_bytes(payload)
-    (folder / f"ch-{key('demo|2')}-1.wrt").write_bytes(payload)
-    other = folder.parent / key("other-fixture")
-    other.mkdir()
-    (other / chapter).write_bytes(payload)
+    payload = (bucket / "1.wrt").read_bytes()
+    (bucket / "1.wrt.bak").write_bytes(payload)
+    for account, version in ((folder, 2), (folder.parent / key("other-fixture"), 1)):
+        other = account / f"books/demo/v{version}/chapters/0"
+        other.mkdir(parents=True)
+        (other / "1.wrt").write_bytes(payload)
 
 
 def record(path, suffix="wrp"):
@@ -59,7 +62,7 @@ def record(path, suffix="wrp"):
     files = card.root
     for part in (WEREAD / key("offline-fixture")).parts:
         files = card.folder(files, part)
-    _, cluster, size = files[f"pos-{key('demo|1')}.{suffix}"]
+    _, cluster, size = card.folder(files, "progress")[f"demo-v1.{suffix}"]
     data = card.chain(cluster)[:size]
     if suffix == "wrp":
         position(data)
@@ -115,7 +118,7 @@ def exercise(reader, saved=None):
 
     def page(name, uid, offset, expected=None):
         def shown(im, log):
-            if b"chapter source=sd" not in log:
+            if b"open_svc fast=1 hit=1" not in log and b"chapter source=sd" not in log:
                 return False
             try:
                 chapter, start = mark(path)
@@ -153,7 +156,8 @@ def exercise(reader, saved=None):
             and struct.unpack_from("<4I", summary, 12) == (1, 2, 2, 2),
             "Wrong shelf progress")
     log = (reader.out / "uart.log").read_bytes()
-    require(b"request=10 cancelled=0" in log and log.count(b"chapter source=sd") == 2
+    require(b"open_svc fast=1 hit=1" in log and b"uid=1 src=wrt" in log
+            and b"request=10 cancelled=0" in log and log.count(b"chapter source=sd") == 1
             and b"chapter source=sd imgs=0 notes=1" in log,
             "Next chapter not preloaded")
     # The page anchor must survive multiple repaginations in both directions.
@@ -173,7 +177,7 @@ def exercise(reader, saved=None):
     tap(reader, *VKEYS["next"])
     third = page("next chapter", 2, 0)
     require(third not in (first, second), "No chapter transition")
-    require((reader.out / "uart.log").read_bytes().count(b"request=6 cancelled=0") == 1,
+    require(b"request=6 cancelled=0" not in (reader.out / "uart.log").read_bytes(),
             "Loaded a prefetched chapter twice")
     tap(reader, 130, 690)
     page("previous chapter", 1, saved_offset, second)
@@ -197,13 +201,13 @@ def check_management(reader, path, offset):
     click("back to shelf", 64, 90)
     click("cache library", 423, 162, b"request=13 cancelled=0")
     panel = click("cache details", 332, 365, b"request=11 cancelled=0")
-    prompt = click("confirmation", 341, 542)
+    prompt = click("confirmation", 341, 630)
     require(prompt.crop(BODY).tobytes() != panel.crop(BODY).tobytes(), "Missing confirmation")
     cancelled = click("cancel removal", 180, 692)
     require(panel.crop(BODY).tobytes() == cancelled.crop(BODY).tobytes(), "Cancel did not restore panel")
     before = Card(path).counts()
     require(before.cached_chapters == 4 and before.wrc_chapters == 1, "Cancelled removal lost data")
-    click("confirm again", 341, 542)
+    click("confirm again", 341, 630)
     click("clear this book", 502, 692, b"request=12 cancelled=0")
     require(mark(path) == (1, offset), "Removal lost reading position")
 
@@ -233,8 +237,10 @@ def main():
         for part in WEREAD.parts:
             files = card.folder(files, part)
         for account, version in (("offline-fixture", 2), ("other-fixture", 1)):
-            chapter = "ch-" + key(f"demo|{version}") + "-1.wrt"
-            require(chapter in card.folder(files, key(account)), "Another version or account was modified")
+            bucket = card.folder(files, key(account))
+            for part in ("books", "demo", f"v{version}", "chapters", "0"):
+                bucket = card.folder(bucket, part)
+            require("1.wrt" in bucket, "Another version or account was modified")
         print("Verified account and version isolation")
 
 

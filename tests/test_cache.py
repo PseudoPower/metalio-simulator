@@ -5,7 +5,7 @@ import zipfile
 import zlib
 from unittest.mock import Mock
 
-from cache import Card, snapshot, position, sync_flags, validate_text, validate_zip_archive
+from cache import Card, snapshot, position, sync_flags, validate_text, validate_wrz, validate_zip_archive
 
 
 class SnapshotTest(unittest.TestCase):
@@ -62,6 +62,50 @@ class SnapshotTest(unittest.TestCase):
         for bad in (mark[:-1], mark + b"x", mark[:-1] + bytes([mark[-1] ^ 1])):
             with self.assertRaises(ValueError):
                 position(bad)
+
+    def test_v2_full_text_and_illustrated_same_uid(self):
+        text = "河边".encode()
+        wrt = struct.pack("<4sII", b"WRT1", len(text), zlib.crc32(text)) + text
+        index = bytes(24) + struct.pack("<I", 259) + wrt[4:12]
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as z:
+            z.writestr("OEBPS/c258.xhtml", b"<html/>")
+        data = {2: wrt, 3: index, 4: archive.getvalue()}
+        card = object.__new__(Card)
+        card.root = {}
+        card.folder = lambda base, name: {"a"*32: ()} if name == "weread" else {}
+        prefix = "books/demo/v7/chapters/1/"
+        card.account_files = lambda base: {prefix + name: (False, i, len(data[i]))
+                                           for name, i in (("258.wrt", 2), ("wrt.idx", 3), ("258t.wrc", 4))}
+        card.chain = data.__getitem__
+        stats = card.counts()
+        self.assertEqual((stats.cached_chapters, stats.wrt_chapters, stats.verified_wrt,
+                          stats.wrc_chapters, stats.invalid), (1, 1, 1, 1, 0))
+        data[3] = index[:-1]
+        self.assertEqual(card.counts().verified_wrt, 0)
+        data[3] = index
+        data[2] = wrt[:-1] + b"x"
+        stats = card.counts()
+        self.assertEqual((stats.cached_chapters, stats.verified_wrt, stats.invalid), (1, 0, 1))
+
+    def test_v2_wrz_raw_package_validation(self):
+        key = b"encKeyB64=="
+        payload = b"PK\x03\x04dummy-encrypted-zip"
+        body = struct.pack("<4siBBHI", b"WRZ1", 258, 1, 1, len(key), len(payload)) + key + payload
+        wrz = body + struct.pack("<I", zlib.crc32(body))
+        validate_wrz(wrz, 258)
+        with self.assertRaises(ValueError):
+            validate_wrz(wrz, 259)
+        with self.assertRaises(ValueError):
+            validate_wrz(wrz[:-5] + bytes([wrz[-5] ^ 1]) + wrz[-4:], 258)
+        card = object.__new__(Card)
+        card.root = {}
+        card.folder = lambda base, name: {"a"*32: ()} if name == "weread" else {}
+        prefix = "books/demo/v7/chapters/1/"
+        card.account_files = lambda base: {prefix + "258.wrz": (False, 5, len(wrz))}
+        card.chain = lambda c: wrz
+        stats = card.counts()
+        self.assertEqual((stats.cached_chapters, stats.wrz_chapters, stats.invalid), (1, 1, 0))
 
     def test_position_summary(self):
         def saved(chapter=2, page=4, sequence=8):
